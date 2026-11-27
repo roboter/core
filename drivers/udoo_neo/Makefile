@@ -87,8 +87,10 @@ $(BIN): $(ELF)
 bridge: grbl_bridge.c shm_stream.h
 	gcc -O2 -Wall grbl_bridge.c -o $(BUILD_DIR)/grbl_bridge
 
+UPLOAD_TIMEOUT ?= 45
+
 upload: $(BIN)
-	udooneo-m4uploader $(BIN)
+	timeout $(UPLOAD_TIMEOUT) udooneo-m4uploader $(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)
