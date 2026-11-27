@@ -65,7 +65,7 @@ OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(notdir $(SRCS)))
 
 vpath %.c . $(GRBL_DIR) $(CMSIS_DRV)
 
-.PHONY: all build upload bridge clean
+.PHONY: all build upload bridge install-bridge clean
 
 all: build
 
@@ -86,6 +86,9 @@ $(BIN): $(ELF)
 
 bridge: grbl_bridge.c shm_stream.h
 	gcc -O2 -Wall grbl_bridge.c -o $(BUILD_DIR)/grbl_bridge
+
+install-bridge: bridge
+	sudo install -o root -g dialout -m 4750 $(BUILD_DIR)/grbl_bridge /usr/local/bin/grbl_bridge
 
 UPLOAD_TIMEOUT ?= 45
 
