@@ -8,19 +8,27 @@ extern uint32_t _sbss, _ebss;
 extern int grbl_enter(void);
 
 void Default_Handler(void) {
+    *(volatile uint32_t *)0xBFF0FFF4u = 0xDEAD0000u | (SCB->ICSR & 0x1FFu);
+    __DSB();
     while (1) {
         __WFI();
     }
 }
 
 void SysTick_Handler(void) __attribute__((weak, alias("Default_Handler")));
-void GPT_Handler(void)     __attribute__((weak, alias("Default_Handler")));
 void EPIT1_Handler(void)   __attribute__((weak, alias("Default_Handler")));
+void EPIT2_Handler(void)   __attribute__((weak, alias("Default_Handler")));
+
+extern const uint32_t vector_table[16 + 112];
 
 void Reset_Handler(void) {
     /* Signal udooneo-m4uploader immediately that M4 booted */
     *(volatile uint32_t *)0xBFF0FFF4u = 0x000001FFu;
     __DSB();
+
+    SCB->VTOR = (uint32_t)vector_table;
+    __DSB();
+    __ISB();
 
     /* Copy .tcm_code to TCML (0x1FFF_8000) */
     uint32_t *src = &_sitcm;
@@ -67,6 +75,6 @@ const uint32_t vector_table[16 + 112] = {
     (uint32_t)Default_Handler,  /* 14: PendSV */
     (uint32_t)SysTick_Handler,  /* 15: SysTick */
     /* External IRQs (16 + IRQn): */
-    [16 + 55] = (uint32_t)GPT_Handler,   /* GPT_IRQn = 55 */
     [16 + 56] = (uint32_t)EPIT1_Handler, /* EPIT1_IRQn = 56 */
+    [16 + 57] = (uint32_t)EPIT2_Handler, /* EPIT2_IRQn = 57 */
 };

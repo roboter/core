@@ -1,8 +1,13 @@
 #include <string.h>
 #include "driver.h"
 #include "state_machine.h"
+#include "system.h"
+#include "protocol.h"
 #include "shm_stream.h"
 #include "gpio_imx.h"
+
+#define USER_LED_PORT    GPIO4
+#define USER_LED_PIN     6u
 
 #define M4_TRACE_FLAGS   (*(volatile uint32_t *)0xBFF0FFF4u)
 #define M4_STOP_FLAG     (*(volatile uint8_t  *)0xBFF0FFFFu)
@@ -17,6 +22,34 @@ static uint32_t pulse_us_ticks = 10u; /* 1 us per GPT tick */
 static axes_signals_t next_dir = {0};
 static bool dir_invert_mask_applied = false;
 static enqueue_realtime_command_ptr enqueue_realtime_command = NULL;
+static bool user_led_state = false;
+
+static status_code_t cmd_led(sys_state_t state, char *args) {
+    (void)state;
+    if (args == NULL || *args == '\0') {
+        user_led_state = !user_led_state;
+    } else if (strcmp(args, "1") == 0 || strcmp(args, "on") == 0 || strcmp(args, "ON") == 0) {
+        user_led_state = true;
+    } else if (strcmp(args, "0") == 0 || strcmp(args, "off") == 0 || strcmp(args, "OFF") == 0) {
+        user_led_state = false;
+    } else {
+        return Status_InvalidStatement;
+    }
+
+    CCM->CCGR3 |= CCM_CCGR3_CG6(3u); /* Ensure GPIO4 clock is enabled */
+    GPIO_WritePinOutput(USER_LED_PORT, USER_LED_PIN, user_led_state ? gpioPinSet : gpioPinClear);
+    hal.stream.write(user_led_state ? "[LED:ON]\r\n" : "[LED:OFF]\r\n");
+    return Status_OK;
+}
+
+static const sys_command_t udoo_sys_commands[] = {
+    { "LED", cmd_led, { .allow_blocking = On }, { .str = "LED[=0|1|OFF|ON] - toggle or set built-in user LED" } },
+};
+
+static sys_commands_t udoo_commands = {
+    .n_commands = sizeof(udoo_sys_commands) / sizeof(sys_command_t),
+    .commands = udoo_sys_commands,
+};
 
 /* ---------------- Atomic & IRQ Helpers ---------------- */
 
@@ -45,14 +78,20 @@ static uint_fast16_t set_value_atomic(volatile uint_fast16_t *value, uint_fast16
     return prev;
 }
 
-/* ---------------- Timing (SysTick 1 ms + GPT 1 MHz) ---------------- */
+/* ---------------- Timing (SysTick 1 ms) ---------------- */
 
 static uint32_t get_elapsed_ticks(void) {
     return elapsed_ticks;
 }
 
 static uint64_t get_micros(void) {
-    return (uint64_t)GPT->CNT;
+    uint32_t ms = elapsed_ticks;
+    uint32_t val = SysTick->VAL;
+    if (elapsed_ticks != ms) {
+        ms = elapsed_ticks;
+        val = SysTick->VAL;
+    }
+    return (uint64_t)ms * 1000ULL + (uint64_t)((227000u - val) / 227u);
 }
 
 static void driver_delay_ms(uint32_t ms, delay_callback_ptr callback) {
@@ -119,6 +158,8 @@ static int32_t shm_read(void) {
     uint8_t c = shm->rx_buf[rd & (GRBL_SHM_RX_SIZE - 1u)];
     __DMB();
     shm->a9_to_m4_rd = rd + 1u;
+    if (enqueue_realtime_command && enqueue_realtime_command(c))
+        return SERIAL_NO_DATA;
     return (int32_t)c;
 }
 
@@ -158,7 +199,7 @@ static enqueue_realtime_command_ptr shm_set_rt_handler(enqueue_realtime_command_
     return prev;
 }
 
-/* ---------------- Stepper Engine (TCML + EPIT1 + GPT) ---------------- */
+/* ---------------- Stepper Engine (TCML + EPIT1 + EPIT2) ---------------- */
 
 TCM_CODE static inline void set_dir_pins(axes_signals_t dir) {
     if (dir.x) X_DIR_PORT->DR |=  (1u << X_DIR_PIN); else X_DIR_PORT->DR &= ~(1u << X_DIR_PIN);
@@ -177,9 +218,9 @@ TCM_CODE void EPIT1_Handler(void) {
     hal.stepper.interrupt_callback();
 }
 
-TCM_CODE void GPT_Handler(void) {
-    GPT->SR = GPT_SR_OF1_MASK;
-    GPT->IR &= ~GPT_IR_OF1IE_MASK;
+TCM_CODE void EPIT2_Handler(void) {
+    EPIT2->SR = EPIT_SR_OCIF_MASK;
+    EPIT2->CR &= ~EPIT_CR_EN_MASK;
     /* End step pulse: return step pins to idle polarity */
     set_step_pins(settings.steppers.step_invert);
 }
@@ -192,7 +233,7 @@ static void stepper_wake_up(void) {
 
 static void stepper_go_idle(bool clear_signals) {
     EPIT1->CR &= ~EPIT_CR_EN_MASK;
-    GPT->IR &= ~GPT_IR_OF1IE_MASK;
+    EPIT2->CR &= ~EPIT_CR_EN_MASK;
     if (clear_signals) {
         set_step_pins(settings.steppers.step_invert);
         set_dir_pins(settings.steppers.dir_invert);
@@ -219,9 +260,10 @@ TCM_CODE static void stepper_pulse_start(stepper_t *stepper) {
     }
     if (stepper->step_out.bits) {
         set_step_pins(stepper->step_out);
-        GPT->OCR1 = GPT->CNT + pulse_us_ticks;
-        GPT->SR = GPT_SR_OF1_MASK;
-        GPT->IR |= GPT_IR_OF1IE_MASK;
+        EPIT2->CR &= ~EPIT_CR_EN_MASK;
+        EPIT2->LR = pulse_us_ticks * 24u - 1u;
+        EPIT2->SR = EPIT_SR_OCIF_MASK;
+        EPIT2->CR |= EPIT_CR_EN_MASK;
     }
 }
 
@@ -287,12 +329,11 @@ static bool driver_setup(settings_t *settings) {
         return false;
     }
 
-    /* Enable GPIO4, GPIO5, EPIT1, GPT clocks */
+    /* Enable GPIO4, GPIO5, EPIT1, EPIT2 clocks (do not touch GPT used by Linux) */
     CCM->CCGR3 |= CCM_CCGR3_CG6(3u); /* GPIO4 */
     CCM->CCGR1 |= CCM_CCGR1_CG15(3u) /* GPIO5 */
                |  CCM_CCGR1_CG6(3u)  /* EPIT1 */
-               |  CCM_CCGR1_CG10(3u) /* GPT bus */
-               |  CCM_CCGR1_CG11(3u);/* GPT serial */
+               |  CCM_CCGR1_CG7(3u); /* EPIT2 */
 
     gpio_out(X_STEP_PORT, X_STEP_PIN);
     gpio_out(Y_STEP_PORT, Y_STEP_PIN);
@@ -307,6 +348,7 @@ static bool driver_setup(settings_t *settings) {
     gpio_in(X_LIMIT_PORT, X_LIMIT_PIN);
     gpio_in(Y_LIMIT_PORT, Y_LIMIT_PIN);
     gpio_in(Z_LIMIT_PORT, Z_LIMIT_PIN);
+    gpio_out(USER_LED_PORT, USER_LED_PIN);
     shm_write("[D2]\r\n");
 
     /* Configure EPIT1: 24 MHz OSC, reload mode, disabled until wake_up */
@@ -318,13 +360,13 @@ static bool driver_setup(settings_t *settings) {
     NVIC_EnableIRQ(EPIT1_IRQn);
     shm_write("[D3]\r\n");
 
-    /* Configure GPT: 24 MHz OSC / 24 = 1 MHz (1 us/tick) free-running */
-    GPT->CR = GPT_CR_SWR_MASK;
-    for (volatile uint32_t t = 0; t < 100000u && (GPT->CR & GPT_CR_SWR_MASK); t++) {}
-    GPT->PR = GPT_PR_PRESCALER24M(23u);
-    GPT->CR = GPT_CR_CLKSRC(5u) | GPT_CR_FRR_MASK | GPT_CR_EN_24M_MASK | GPT_CR_EN_MASK;
-    NVIC_SetPriority(GPT_IRQn, 2u);
-    NVIC_EnableIRQ(GPT_IRQn);
+    /* Configure EPIT2: 24 MHz OSC one-shot for step pulse off-time */
+    EPIT2->CR = EPIT_CR_SWR_MASK;
+    for (volatile uint32_t t = 0; t < 100000u && (EPIT2->CR & EPIT_CR_SWR_MASK); t++) {}
+    EPIT2->CR = EPIT_CR_CLKSRC(3u) | EPIT_CR_RLD_MASK | EPIT_CR_OCIEN_MASK |
+                EPIT_CR_IOVW_MASK  | EPIT_CR_ENMOD_MASK;
+    NVIC_SetPriority(EPIT2_IRQn, 2u);
+    NVIC_EnableIRQ(EPIT2_IRQn);
     shm_write("[D4]\r\n");
 
     pulse_us_ticks = (uint32_t)settings->steppers.pulse_microseconds;
@@ -388,10 +430,17 @@ bool driver_init(void) {
     hal.stream.reset_read_buffer = shm_reset_read;
     hal.stream.cancel_read_buffer = shm_cancel_read;
     hal.stream.set_enqueue_rt_handler = shm_set_rt_handler;
+    /* hal.stream is assigned directly (not via stream_connect), so register the
+       realtime handler ourselves - otherwise '?', '!', '~', 0x18 are never picked off */
+    enqueue_realtime_command = protocol_enqueue_realtime_command;
 
     hal.driver_cap.control_pull_up = On;
     hal.driver_cap.limits_pull_up = On;
+    hal.driver_cap.step_pulse_delay = On;
     hal.limits_cap.min.mask = AXES_BITMASK;
 
+    system_register_commands(&udoo_commands);
+
+    shm_write("[I1]\r\n");
     return true;
 }
